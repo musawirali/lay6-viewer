@@ -1,5 +1,6 @@
 import {
   Cpu,
+  Download,
   FileUp,
   FlipVertical2,
   Layers,
@@ -15,6 +16,7 @@ import { useMemo, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
 import './App.css'
 import BoardCanvas, { type ViewerCommand } from './components/BoardCanvas'
+import { exportBoardToKiCadPcb } from './lay6/kicadExport'
 import {
   LAY6_LAYERS,
   OBJECT_TYPE_LABELS,
@@ -40,6 +42,26 @@ function objectLabel(object: Lay6Object) {
 
 function buildCommand(type: ViewerCommand['type']): ViewerCommand {
   return { type, id: Date.now() + Math.random() }
+}
+
+function exportFileName(fileName: string, boardName: string) {
+  const baseName = (fileName || boardName || 'lay6-board')
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-z0-9._-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+  return `${baseName || 'lay6-board'}.kicad_pcb`
+}
+
+function downloadTextFile(fileName: string, contents: string) {
+  const blob = new Blob([contents], { type: 'application/x-kicad-pcb;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = fileName
+  document.body.append(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
 }
 
 function App() {
@@ -122,6 +144,18 @@ function App() {
     setIsDragging(false)
     const file = event.dataTransfer.files[0]
     if (file) void openFile(file)
+  }
+
+  function exportKiCadBoard() {
+    if (!board) return
+    try {
+      downloadTextFile(
+        exportFileName(fileName, board.header.name),
+        exportBoardToKiCadPcb(board),
+      )
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to export KiCad board')
+    }
   }
 
   return (
@@ -264,6 +298,14 @@ function App() {
           <div className="toolbar-group">
             <button type="button" onClick={chooseFile} title="Open file">
               <Upload size={18} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={exportKiCadBoard}
+              title="Export KiCad .kicad_pcb"
+              disabled={!board}
+            >
+              <Download size={18} aria-hidden="true" />
             </button>
             <button
               type="button"

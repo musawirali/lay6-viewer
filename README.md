@@ -4,9 +4,15 @@ Browser-based viewer for Sprint-Layout 6 `.lay6` PCB files.
 
 Public app: <https://musawirali.github.io/lay6-viewer/>
 
-The app parses the binary file in the browser and renders the board on a canvas with layer toggles, pan/zoom, hover inspection, and component lookup. No server is required.
+The app parses the binary file in the browser and renders the board on a canvas with layer toggles, pan/zoom, rotate/flip view controls, hover inspection, component lookup, and KiCad `.kicad_pcb` export. No server is required.
 
 Rendering is split into two phases: each loaded board is rasterized once into one offscreen canvas per layer, then pan/zoom/layer changes composite those cached layers into the visible canvas. Hover and click inspection use a fixed-grid spatial index so pointer moves do not scan every board object.
+
+## KiCad Export
+
+The export button writes a standalone KiCad PCB board file (`.kicad_pcb`) using KiCad's S-expression board format. The conversion maps Sprint-Layout layers to KiCad layers, including `F.Cu`, `B.Cu`, `In1.Cu`, `In2.Cu`, `F.SilkS`, `B.SilkS`, and `Edge.Cuts`.
+
+This is a board-geometry export, not a schematic or library reconstruction. Pads are emitted as board-only KiCad footprints, copper lines are emitted as track segments, and drawings/text/polygons are emitted as KiCad graphic items.
 
 ## Local Development
 
