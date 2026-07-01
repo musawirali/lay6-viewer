@@ -29,6 +29,7 @@ type BoardCanvasProps = {
   board: Lay6Board | null
   command: ViewerCommand
   selectedObjectId: number | null
+  highlightedIds: Set<number> | null
   visibleLayers: Set<number>
   onHoverObject: (object: Lay6Object | null) => void
   onSelectObject: (object: Lay6Object | null) => void
@@ -63,6 +64,7 @@ type RenderState = {
   layerCaches: LayerCache[]
   objectEntries: ObjectEntry[]
   selectedObject: Lay6Object | null
+  highlightedObjects: Lay6Object[]
   size: { width: number; height: number }
   visibleLayers: Set<number>
 }
@@ -371,6 +373,93 @@ function renderObject(
   context.restore()
 }
 
+const HIGHLIGHT_COLOR = '#ffd54a'
+
+// Draws a copper object as a bright overlay so the whole connected net stands
+// out from the rest of the board. Traces get a soft halo plus a solid core so
+// they stay legible at any zoom.
+function renderNetHighlight(
+  context: CanvasRenderingContext2D,
+  board: Lay6Board,
+  object: Lay6Object,
+  scale: number,
+) {
+  const minVisibleWidth = 1 / scale
+  context.save()
+  context.strokeStyle = HIGHLIGHT_COLOR
+  context.fillStyle = HIGHLIGHT_COLOR
+  context.lineCap = 'round'
+  context.lineJoin = 'round'
+
+  if (object.type === 6 && object.points.length >= 2) {
+    const points = object.points.map((point) => toWorldPoint(board, point))
+    const coreWidth = Math.max(object.lineWidth, minVisibleWidth * 2)
+    context.globalAlpha = 0.28
+    context.lineWidth = coreWidth + Math.max(coreWidth * 0.9, minVisibleWidth * 4)
+    drawPolyline(context, points)
+    context.stroke()
+    context.globalAlpha = 1
+    context.lineWidth = coreWidth
+    drawPolyline(context, points)
+    context.stroke()
+  } else if (object.type === 5) {
+    const center = toWorldPoint(board, { x: object.x, y: object.y })
+    const circle = circleMetrics(object)
+    context.globalAlpha = 1
+    context.lineWidth = Math.max(circle.strokeWidth, minVisibleWidth * 2)
+    context.beginPath()
+    if (circle.fullCircle) {
+      context.arc(center.x, center.y, circle.radius, 0, Math.PI * 2)
+    } else {
+      context.arc(center.x, center.y, circle.radius, circle.startRadians, circle.endRadians)
+    }
+    context.stroke()
+  } else if (object.type === 2) {
+    const center = toWorldPoint(board, { x: object.x, y: object.y })
+    context.globalAlpha = 1
+    context.beginPath()
+    drawPadShape(context, center, object.out, object.thtShape)
+    context.fill()
+    if (object.in > 0) {
+      context.fillStyle = '#0d0e0e'
+      context.beginPath()
+      context.arc(center.x, center.y, object.in, 0, Math.PI * 2)
+      context.fill()
+    }
+  } else if (object.type === 8 && object.points.length >= 3) {
+    const points = object.points.map((point) => toWorldPoint(board, point))
+    context.globalAlpha = 1
+    drawPolyline(context, points, true)
+    context.fill()
+  }
+
+  context.restore()
+}
+
+// Overlay drawn on top of the board. When the pick belongs to a copper net the
+// whole net is highlighted so it can be followed; otherwise a single object is
+// marked with the dashed selection box.
+function drawSelection(
+  context: CanvasRenderingContext2D,
+  board: Lay6Board,
+  selectedObject: Lay6Object | null,
+  highlightedObjects: Lay6Object[],
+  visibleLayers: Set<number>,
+  scale: number,
+  padHoleMode: 'erase' | 'background' = 'erase',
+) {
+  if (highlightedObjects.length > 0) {
+    for (const object of highlightedObjects) {
+      if (!visibleLayers.has(object.layer)) continue
+      renderNetHighlight(context, board, object, scale)
+    }
+    return
+  }
+  if (selectedObject && visibleLayers.has(selectedObject.layer)) {
+    renderObject(context, board, selectedObject, scale, true, padHoleMode)
+  }
+}
+
 function buildLayerCaches(
   board: Lay6Board,
   bounds: Bounds,
@@ -434,6 +523,72 @@ function drawGrid(
   context.restore()
 }
 
+function pointInPolygon(point: Lay6Point, polygon: Lay6Point[]) {
+  let inside = false
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
+    const intersects =
+      polygon[i].y > point.y !== polygon[j].y > point.y &&
+      point.x <
+        ((polygon[j].x - polygon[i].x) * (point.y - polygon[i].y)) /
+          (polygon[j].y - polygon[i].y) +
+          polygon[i].x
+    if (intersects) inside = !inside
+  }
+  return inside
+}
+
+function distanceToBounds(point: Lay6Point, bounds: Bounds) {
+  const dx = Math.max(bounds.minX - point.x, 0, point.x - bounds.maxX)
+  const dy = Math.max(bounds.minY - point.y, 0, point.y - bounds.maxY)
+  return Math.hypot(dx, dy)
+}
+
+// Distance from the cursor to the object's surface (0 when the cursor is on or
+// inside it), or Infinity when it is out of clicking range. Used to rank
+// overlapping candidates so the feature you point at wins over its neighbours.
+function hitDistance(
+  board: Lay6Board,
+  object: Lay6Object,
+  point: Lay6Point,
+  tolerance: number,
+) {
+  if (object.type === 6 && object.points.length >= 2) {
+    const points = object.points.map((candidate) => toWorldPoint(board, candidate))
+    let nearest = Number.POSITIVE_INFINITY
+    for (let index = 1; index < points.length; index += 1) {
+      nearest = Math.min(nearest, distanceToSegment(point, points[index - 1], points[index]))
+    }
+    const surface = Math.max(0, nearest - object.lineWidth / 2)
+    return surface <= tolerance ? surface : Number.POSITIVE_INFINITY
+  }
+
+  if (object.type === 4 && object.points.length >= 3) {
+    const points = object.points.map((candidate) => toWorldPoint(board, candidate))
+    if (pointInPolygon(point, points)) return 0
+    let nearest = Number.POSITIVE_INFINITY
+    for (let index = 0; index < points.length; index += 1) {
+      const previous = points[index === 0 ? points.length - 1 : index - 1]
+      nearest = Math.min(nearest, distanceToSegment(point, previous, points[index]))
+    }
+    return nearest <= tolerance ? nearest : Number.POSITIVE_INFINITY
+  }
+
+  if (object.type === 2) {
+    const center = toWorldPoint(board, { x: object.x, y: object.y })
+    const surface = Math.max(0, Math.hypot(point.x - center.x, point.y - center.y) - object.out)
+    return surface <= tolerance ? surface : Number.POSITIVE_INFINITY
+  }
+
+  const distance = distanceToBounds(point, objectBounds(board, object))
+  return distance <= tolerance ? distance : Number.POSITIVE_INFINITY
+}
+
+// Traces, pads and vias are what you click to follow a net, so they win over
+// large area fills (copper pours) and text that happen to sit under the cursor.
+function hitTier(object: Lay6Object) {
+  return object.type === 4 || object.type === 7 ? 1 : 0
+}
+
 function findObjectAt(
   board: Lay6Board,
   point: Lay6Point,
@@ -446,28 +601,32 @@ function findObjectAt(
     ? hitCandidates(hitIndex, point, tolerance)
     : board.objects
 
+  let best: Lay6Object | null = null
+  let bestTier = Number.POSITIVE_INFINITY
+  let bestDistance = Number.POSITIVE_INFINITY
+  let bestArea = Number.POSITIVE_INFINITY
+
   for (const object of candidates) {
     if (!visibleLayers.has(object.layer)) continue
+    const distance = hitDistance(board, object, point, tolerance)
+    if (!Number.isFinite(distance)) continue
 
-    if (object.type === 6 && object.points.length >= 2) {
-      const points = object.points.map((candidate) => toWorldPoint(board, candidate))
-      for (let pointIndex = 1; pointIndex < points.length; pointIndex += 1) {
-        const distance = distanceToSegment(point, points[pointIndex - 1], points[pointIndex])
-        if (distance <= Math.max(object.lineWidth / 2, tolerance)) return object
-      }
-    } else {
-      const bounds = expandBounds(objectBounds(board, object), tolerance)
-      if (
-        point.x >= bounds.minX &&
-        point.x <= bounds.maxX &&
-        point.y >= bounds.minY &&
-        point.y <= bounds.maxY
-      ) {
-        return object
-      }
+    const tier = hitTier(object)
+    const bounds = objectBounds(board, object)
+    const area = (bounds.maxX - bounds.minX) * (bounds.maxY - bounds.minY)
+    const better =
+      tier < bestTier ||
+      (tier === bestTier &&
+        (distance < bestDistance || (distance === bestDistance && area < bestArea)))
+    if (better) {
+      best = object
+      bestTier = tier
+      bestDistance = distance
+      bestArea = area
     }
   }
-  return null
+
+  return best
 }
 
 function hitCandidates(hitIndex: HitIndex, point: Lay6Point, tolerance: number) {
@@ -521,6 +680,7 @@ export default function BoardCanvas({
   board,
   command,
   selectedObjectId,
+  highlightedIds,
   visibleLayers,
   onHoverObject,
   onSelectObject,
@@ -546,6 +706,7 @@ export default function BoardCanvas({
     layerCaches: [],
     objectEntries: [],
     selectedObject: null,
+    highlightedObjects: [],
     size: { width: 0, height: 0 },
     visibleLayers,
   })
@@ -562,6 +723,10 @@ export default function BoardCanvas({
     () => board?.objects.find((object) => object.id === selectedObjectId) ?? null,
     [board, selectedObjectId],
   )
+  const highlightedObjects = useMemo(() => {
+    if (!board || !highlightedIds || highlightedIds.size === 0) return []
+    return board.objects.filter((object) => highlightedIds.has(object.id))
+  }, [board, highlightedIds])
 
   renderStateRef.current = {
     board,
@@ -569,6 +734,7 @@ export default function BoardCanvas({
     layerCaches,
     objectEntries,
     selectedObject,
+    highlightedObjects,
     size,
     visibleLayers,
   }
@@ -581,6 +747,7 @@ export default function BoardCanvas({
       bounds: currentBounds,
       layerCaches: currentLayerCaches,
       selectedObject: currentSelectedObject,
+      highlightedObjects: currentHighlightedObjects,
       visibleLayers: currentVisibleLayers,
     } = renderStateRef.current
     const measuredRect = canvas.getBoundingClientRect()
@@ -640,9 +807,14 @@ export default function BoardCanvas({
       context.drawImage(cache.canvas, currentBounds.minX, currentBounds.minY, worldWidth, worldHeight)
     }
 
-    if (currentSelectedObject && currentVisibleLayers.has(currentSelectedObject.layer)) {
-      renderObject(context, currentBoard, currentSelectedObject, camera.scale, true)
-    }
+    drawSelection(
+      context,
+      currentBoard,
+      currentSelectedObject,
+      currentHighlightedObjects,
+      currentVisibleLayers,
+      camera.scale,
+    )
   }, [])
 
   const drawDetailedFrame = useCallback(() => {
@@ -653,6 +825,7 @@ export default function BoardCanvas({
       bounds: currentBounds,
       objectEntries: currentObjectEntries,
       selectedObject: currentSelectedObject,
+      highlightedObjects: currentHighlightedObjects,
       visibleLayers: currentVisibleLayers,
     } = renderStateRef.current
     const measuredRect = canvas.getBoundingClientRect()
@@ -718,9 +891,15 @@ export default function BoardCanvas({
       }
     }
 
-    if (currentSelectedObject && currentVisibleLayers.has(currentSelectedObject.layer)) {
-      renderObject(context, currentBoard, currentSelectedObject, camera.scale, true, 'background')
-    }
+    drawSelection(
+      context,
+      currentBoard,
+      currentSelectedObject,
+      currentHighlightedObjects,
+      currentVisibleLayers,
+      camera.scale,
+      'background',
+    )
   }, [])
 
   const scheduleDraw = useCallback(() => {
@@ -841,6 +1020,7 @@ export default function BoardCanvas({
     board,
     bounds,
     drawFrame,
+    highlightedObjects,
     layerCaches,
     objectEntries,
     scheduleDetailedDraw,

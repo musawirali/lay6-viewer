@@ -16,6 +16,7 @@ import { useMemo, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
 import './App.css'
 import BoardCanvas, { type ViewerCommand } from './components/BoardCanvas'
+import { buildNetMap } from './lay6/connectivity'
 import { exportBoardToKiCadPcb } from './lay6/kicadExport'
 import {
   LAY6_LAYERS,
@@ -80,6 +81,14 @@ function App() {
 
   const board: Lay6Board | null = parsedFile?.boards[0] ?? null
   const summary = useMemo(() => (board ? summarizeBoard(board) : null), [board])
+  const netMap = useMemo(() => (board ? buildNetMap(board) : null), [board])
+
+  const highlightedIds = useMemo(() => {
+    if (!netMap || selectedObjectId == null) return null
+    const netId = netMap.objectToNet.get(selectedObjectId)
+    if (netId == null) return null
+    return netMap.netToObjects.get(netId) ?? null
+  }, [netMap, selectedObjectId])
 
   const components = useMemo(() => {
     if (!board) return []
@@ -362,9 +371,11 @@ function App() {
           <div className="toolbar-status">
             {hoverObject
               ? `${objectLabel(hoverObject)} #${hoverObject.id} · L${hoverObject.layer}`
-              : board
-                ? `${board.header.name} · ${summary?.totalObjects.toLocaleString()} objects`
-                : 'Ready'}
+              : highlightedIds && highlightedIds.size > 0
+                ? `Net highlighted · ${highlightedIds.size.toLocaleString()} features`
+                : board
+                  ? `${board.header.name} · ${summary?.totalObjects.toLocaleString()} objects`
+                  : 'Ready'}
           </div>
         </div>
 
@@ -372,6 +383,7 @@ function App() {
           board={board}
           command={viewerCommand}
           selectedObjectId={selectedObjectId}
+          highlightedIds={highlightedIds}
           visibleLayers={visibleLayers}
           onHoverObject={setHoverObject}
           onSelectObject={(object) => setSelectedObjectId(object?.id ?? null)}
